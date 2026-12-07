@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Patch the 5.0.4 Engine binary: the NH08 config flags and the splash path (same size, fixed addresses).
+"""Patch the 5.0.4 Engine binary: the NH08 config flags, the splash path and the stream UI's hook (same size, fixed addresses).
 
   engine-patch.py apply <in> <out> <patch>...
       Write <in> with the selected patches applied to <out>. <in> must be the stock 5.0.4 Engine,
@@ -9,9 +9,11 @@
 
 Patches:
   beat-jump  audio.deck.hasBeatJump = 1                                  (beat jump)
+  beat-jump-size  The "Default Beat Jump Size" preference is shown        (beat jump)
   dj-fx      audio.fx.hasDJFx = 1, hasLimitedTouchFx = 1, hasNHFx = 0    (extra FX)
   splash     Engine's splash image is file:///usr/Engine/emod.png         (boot splash)
-All three are proven on the unit.
+  stream-ui  The main UI also loads file:///usr/Engine/emod.qml           (live streaming)
+All are proven on the unit.
 """
 import hashlib, struct, sys
 
@@ -32,11 +34,21 @@ PATCHES = {
         (0xf6c0d4, le32(0xe3002101), le32(0xe5c42122)),  # movw r2, 0x101 -> strb r2, [r4, 0x122]: hasDJFx = 1
         (0xf6c0dc, le32(0xe18420b3), le32(0xe5c42125)),  # strh r2, [r4, r3] -> strb r2, [r4, 0x125]: hasLimitedTouchFx = 1, hasNHFx stays 0
     ],
+    # In the raw Qt resource /Skins/EmbeddedCommon/Views/ControlCenter/Tabs/Preferences/Entries/DefaultBeatJump.qml:
+    # the entry is shown whatever Config.device.hasAutoLoop says (false on NH08); a comment pads the line to the stock length
+    'beat-jump-size': [
+        (0x2234a04, b'active: Config.device.hasAutoLoop', b'active: true // fixstream 02 size'),
+    ],
     # In the raw (uncompressed) Qt resource /Skins/EmbeddedCommon/Views/EmbeddedCommon.qml:
     # the splashScreenImageLocation binding, a literal URL (no geometry tag) padded to the stock length with a comment
     'splash': [
         (0x213f65f, b'Qt.resolvedUrl(`../img/SplashScreen${screenGeometryTag}.png`)',
                     b'"file:///usr/Engine/emod.png" // fixstream 07: Engine splash.'),
+    ],
+    # The same resource, always loaded: a comment and blank lines make room for a Loader. A missing or broken file only logs a warning.
+    'stream-ui': [
+        (0x213f56b, b'// Base class usable for center screen only\nEmbeddedBase {\n\tid: embeddedBase\n\n\n',
+                    b'EmbeddedBase {\n\tid: embeddedBase\n\tLoader{source:"file:///usr/Engine/emod.qml"}\n'),
     ],
 }
 

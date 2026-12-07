@@ -1,0 +1,12 @@
+# One HTTP request to the control script. The time limit ends a client that connects and says nothing.
+[Unit]
+Description=Stream control request
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/Engine/emod-stream http
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=10
+LogLevelMax=warning

@@ -4,7 +4,7 @@
 #      rotated 90° clockwise to 800×1280, BGRA, 4,096,000 bytes (stored uncompressed in AZ01).
 #   2. Engine's own splash: the same PNG at /usr/Engine/emod.png, and Engine's splash path points there
 #      (engine-patch.py, patch splash: the EmbeddedCommon.qml binding JC11 inherits).
-# Applies to stock Engine or to the beat jump or extra FX mod's output (engine-patch.py checks); the edits don't overlap.
+# Applies to stock Engine or to the output of the mods before it (engine-patch.py checks); the edits don't overlap.
 
 ENGINE=/usr/Engine/Engine
 PNG=/usr/Engine/emod.png

@@ -1,0 +1,273 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Control script of the Icecast stream. Nothing of it runs while no request is being served and no stream is on.
+#   emod-stream http     One HTTP request on stdin and stdout, from the socket unit (emod-stream-ctl.socket):
+#                        GET /status, POST /start, POST /stop, POST /title (the body is the text). Each answers {"state":..,"reason":..}.
+#                        A title only changes what Icecast shows as playing, never the stream: the stream's own process sends it.
+#   emod-stream run      The stream itself, run by emod-stream.service: the shim's capture -> ffmpeg encoding -> emod-hold -> ffmpeg
+#                        uploading. Only the uploader is retried, with backoff, so a drop loses no audio until emod-hold's ring is full.
+#   emod-stream status | start | stop   The same as the HTTP requests, for a shell.
+# States: off, live, reconnecting (also while first connecting), failed. Off after every boot: the state is in /run,
+# and the service has no [Install] section.
+# Config: icecast.txt at the top of a drive under /media (SD card or USB stick; the first by name wins), read when a stream starts,
+# key=value lines:
+#   server=http://host:port or https://host:port   mount=/name.aac   password=...   name=...
+#   Optional: description=...   genre=...   (sent when the stream connects)   titles=off   (no now-playing titles)
+# With https, ffmpeg (FFmpeg 9) checks the server's certificate and name against the CA bundle, and a refused certificate stops the stream.
+# The password goes into the uploader's arguments, and so into its messages when it can't connect. Those stay only until it has
+# ended and been classified. Reasons are fixed strings here, never ffmpeg's output.
+RUN=${EMOD_STREAM_RUN:-/run/emod-stream}
+MEDIA=${EMOD_STREAM_MEDIA:-/media}
+FFMPEG=${EMOD_STREAM_FFMPEG:-/usr/Engine/emod-ffmpeg}
+HOLD=${EMOD_STREAM_HOLD:-/usr/Engine/emod-hold}
+CAPTURE=${EMOD_STREAM_CAPTURE:-/tmp/emod-master.fifo}
+CA=${EMOD_STREAM_CA:-/etc/ssl/certs/ca-certificates.crt}
+SERVICE=emod-stream.service
+CONF=icecast.txt
+BACKOFF_MAX=30
+HOLD_BYTES=614400  # About 30 s at 160 kbit/s
+STALL_SECONDS=15
+TITLE_MAX=1024  # Bytes
+TITLE_TIMEOUT=10  # Seconds for one metadata update
+CR=$(printf '\r')
+umask 077
+
+write_state() {  # <state> <reason>
+	mkdir -p "$RUN"
+	printf '%s\n%s\n' "$1" "$2" > "$RUN/state.tmp.$$" && mv -f "$RUN/state.tmp.$$" "$RUN/state"
+}
+service_up() { systemctl is-active --quiet "$SERVICE"; }
+
+status_json() {
+	STATE=off REASON=
+	if [ -r "$RUN/state" ]; then
+		{ IFS= read -r STATE; IFS= read -r REASON; } < "$RUN/state"
+	fi
+	case $STATE in
+	live|reconnecting) service_up || { STATE=failed REASON="Stream process stopped"; } ;;
+	esac
+	printf '{"state":"%s","reason":"%s"}' "$STATE" "$REASON"
+}
+
+load_config() {  # Sets HOST, TLS, MOUNT, PASSWORD_URL, NAME, or ERROR and returns 1. Reads the file, never runs it.
+	SERVER= MOUNT= PASSWORD= NAME= DESCRIPTION= GENRE= TITLES=on FILE=
+	for d in "$MEDIA"/*/; do
+		case $d in */az01-internal/) continue ;; esac  # The unit's internal data partition
+		if [ -r "$d$CONF" ]; then FILE=$d$CONF; break; fi
+	done
+	if [ -z "$FILE" ]; then ERROR="No $CONF on the SD card or USB stick"; return 1; fi
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%"$CR"}
+		case $line in
+		server=*) SERVER=${line#*=} ;;
+		mount=*) MOUNT=${line#*=} ;;
+		password=*) PASSWORD=${line#*=} ;;
+		name=*) NAME=${line#*=} ;;
+		description=*) DESCRIPTION=${line#*=} ;;
+		genre=*) GENRE=${line#*=} ;;
+		titles=*) TITLES=$(printf '%s' "${line#*=}" | tr -d ' \t' | tr 'A-Z' 'a-z') ;;
+		esac
+	done < "$FILE"
+	for k in server mount password name; do
+		case $k in server) v=$SERVER ;; mount) v=$MOUNT ;; password) v=$PASSWORD ;; name) v=$NAME ;; esac
+		if [ -z "$v" ]; then ERROR="$CONF has no $k"; return 1; fi
+	done
+	SERVER=${SERVER%/}
+	case $SERVER in
+	http://*) TLS=0 HOST=${SERVER#http://} ;;
+	https://*) TLS=1 HOST=${SERVER#https://} ;;
+	*) ERROR="server must start with http:// or https://"; return 1 ;;
+	esac
+	case $MOUNT in /*) ;; *) ERROR="mount must start with /"; return 1 ;; esac
+	PASSWORD_URL=$(printf '%s' "$PASSWORD" | sed -e 's/%/%25/g' -e 's/@/%40/g' -e 's/:/%3A/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/#/%23/g' -e 's/ /%20/g')
+	[ -x "$FFMPEG" ] && [ -x "$HOLD" ] || { ERROR="Encoder not installed"; return 1; }
+	[ -e "$CAPTURE" ] || { ERROR="Audio capture not running"; return 1; }
+}
+
+start() {
+	if [ -r "$RUN/state" ] && service_up; then return; fi  # Already on
+	if ! load_config; then write_state failed "$ERROR"; return; fi
+	write_state reconnecting Connecting
+	systemctl start "$SERVICE" > /dev/null 2>&1 || write_state failed "Stream service did not start"
+}
+
+stop() {
+	write_state off ""  # First too: until it's down, status would call the stream dead, and the UI stops polling on that
+	systemctl stop "$SERVICE" > /dev/null 2>&1
+	rm -f "$RUN/uploader.err" "$RUN/encoded.fifo" "$RUN/hold.fifo" "$RUN/progress" "$RUN/uploader.pid" "$RUN/was-live" \
+		"$RUN/title" "$RUN/title.tmp".* "$RUN/title.sending" "$RUN/title.sent" "$RUN/connection"
+	write_state off ""
+}
+
+encoder_loop() {  # Until stopped. ffmpeg only ends when the capture does, as when Engine restarts: then it waits for the next
+	CHILD=
+	trap '[ -z "$CHILD" ] || kill "$CHILD" 2> /dev/null; exit 0' TERM INT
+	while :; do
+		"$FFMPEG" -hide_banner -nostats -loglevel error \
+			-f s32le -ar 44100 -ac 2 -i pipe:0 -c:a aac -aac_coder twoloop -b:a 160k -f adts pipe:1 < "$CAPTURE" 2> /dev/null &
+		CHILD=$!
+		wait "$CHILD"
+		sleep 1 &
+		CHILD=$!
+		wait "$CHILD"
+	done
+}
+
+start_audio_side() {  # The audio side, which stays up through drops. Reads the FIFOs from here on: each end blocks until the other opens
+	rm -f "$RUN/encoded.fifo" "$RUN/hold.fifo"
+	mkfifo "$RUN/encoded.fifo" "$RUN/hold.fifo"
+	(
+		"$HOLD" "$RUN/hold.fifo" "$RUN/uploader.pid" "$HOLD_BYTES" "$STALL_SECONDS" < "$RUN/encoded.fifo"
+		kill -USR1 $$  # The next uploader would otherwise wait for it forever. It only ends if the audio side has
+	) &
+	HOLDER=$!
+	encoder_loop > "$RUN/encoded.fifo" &
+	ENCODER=$!
+}
+
+set_title() {  # <text>: the title to send while a stream is on. One line; ignored while off
+	case $(status_json) in *'"state":"live"'*|*'"state":"reconnecting"'*) ;; *) return ;; esac
+	printf '%s' "$1" | tr '\r\n' '  ' > "$RUN/title.tmp.$$" && mv -f "$RUN/title.tmp.$$" "$RUN/title"
+}
+
+send_title() {  # <file>: one metadata update with the title in it. A failure is logged and dropped: the next title or reconnect tries again
+	song=$1
+	if [ "$TLS" = 1 ]; then set -- --cacert "$CA"; else set --; fi
+	# The login goes in on stdin, as curl's config, so it isn't in curl's arguments
+	printf 'user = "source:%s"\n' "$(printf '%s' "$PASSWORD" | sed 's/[\\"]/\\&/g')" |
+		curl -s -f -o /dev/null --max-time "$TITLE_TIMEOUT" -K - "$@" -G --data-urlencode mode=updinfo --data-urlencode "mount=$MOUNT" \
+			--data-urlencode charset=UTF-8 --data-urlencode "song@$song" "$SERVER/admin/metadata" ||
+		echo "emod-stream: title update failed" >&2
+}
+
+title_loop() {  # While the stream is on: sends each new title once the stream is live, and the last one again after a reconnect
+	trap 'exit 0' TERM
+	sent_on=
+	while :; do
+		sleep 1
+		[ -e "$RUN/was-live" ] && [ -s "$RUN/title" ] || continue
+		connection=$(cat "$RUN/connection" 2> /dev/null)
+		[ "$connection" != "$sent_on" ] || ! cmp -s "$RUN/title" "$RUN/title.sent" || continue
+		cp "$RUN/title" "$RUN/title.sending" || continue
+		send_title "$RUN/title.sending"
+		mv -f "$RUN/title.sending" "$RUN/title.sent"
+		sent_on=$connection  # The connection it was read for: a drop during the update makes the next one count as unsent
+	done
+}
+
+upload() {  # One run of the uploader, until it ends. Live from its first progress line, which comes once the server took the stream.
+	rm -f "$RUN/progress" "$RUN/was-live"
+	CONNECTION=$((CONNECTION + 1))  # A new connection has no title until the title loop sends it again
+	echo "$CONNECTION" > "$RUN/connection.tmp" && mv -f "$RUN/connection.tmp" "$RUN/connection"
+	mkfifo "$RUN/progress"
+	set --
+	if [ -n "$DESCRIPTION" ]; then set -- "$@" -ice_description "$DESCRIPTION"; fi
+	if [ -n "$GENRE" ]; then set -- "$@" -ice_genre "$GENRE"; fi
+	if [ "$TLS" = 1 ]; then set -- "$@" -tls 1; fi
+	# -nofind_stream_info: so it shouldn't read before the server accepted. Measured: four failed attempts cost about a second of held audio
+	SSL_CERT_FILE=$CA "$FFMPEG" -hide_banner -nostats -loglevel error -progress pipe:1 -nofind_stream_info -f data -i pipe:0 -map 0 -c copy \
+		-content_type audio/aac -ice_name "$NAME" "$@" -f data "icecast://source:$PASSWORD_URL@$HOST$MOUNT" \
+		< "$RUN/hold.fifo" > "$RUN/progress" 2> "$RUN/uploader.err" &
+	UPLOADER=$!
+	echo "$UPLOADER" > "$RUN/uploader.pid"
+	while IFS= read -r line; do
+		case $line in progress=*)
+			if [ ! -e "$RUN/was-live" ]; then : > "$RUN/was-live"; write_state live ""; fi ;;
+		esac
+	done < "$RUN/progress" &
+	WATCHER=$!
+	wait "$UPLOADER"
+	wait "$WATCHER"
+	rm -f "$RUN/uploader.pid"
+	UPLOADER= WATCHER=
+}
+
+quit() {  # Ends everything. Writes no state: its callers have, or stop does once the service is down.
+	rm -f "$RUN/uploader.err"
+	[ -z "$UPLOADER" ] || kill -9 "$UPLOADER" 2> /dev/null  # It may be stuck on a dead connection, where it ignores TERM
+	[ -z "$WATCHER" ] || kill "$WATCHER" 2> /dev/null
+	[ -z "$SLEEPER" ] || kill "$SLEEPER" 2> /dev/null
+	[ -z "$TITLER" ] || kill "$TITLER" 2> /dev/null
+	[ -z "$HOLDER" ] || kill "$HOLDER" 2> /dev/null  # Before the encoder, whose end would make it report
+	[ -z "$ENCODER" ] || kill "$ENCODER" 2> /dev/null
+	exit 0
+}
+
+run() {
+	ENCODER= HOLDER= UPLOADER= WATCHER= SLEEPER= TITLER= CONNECTION=0
+	trap quit TERM INT
+	trap 'rm -f "$RUN/uploader.err"; write_state failed "Stream process stopped"; quit' USR1
+	if ! load_config; then write_state failed "$ERROR"; exit 0; fi
+	start_audio_side
+	rm -f "$RUN/title" "$RUN/title.sent" "$RUN/connection"  # Left by a stream that failed: the UI sends the current one
+	if [ "$TITLES" != off ]; then
+		title_loop &
+		TITLER=$!
+	fi
+	delay=1
+	while :; do
+		upload
+		if grep -q -E '401 Unauthorized|authorization failed' "$RUN/uploader.err"; then
+			rm -f "$RUN/uploader.err"
+			write_state failed "Wrong password"
+			quit
+		fi
+		if grep -q 'certificate verify failed' "$RUN/uploader.err"; then
+			rm -f "$RUN/uploader.err"
+			write_state failed "Server certificate refused"
+			quit
+		fi
+		rm -f "$RUN/uploader.err"
+		if [ -e "$RUN/was-live" ]; then delay=1; fi
+		write_state reconnecting "Connection lost"
+		sleep "$delay" &
+		SLEEPER=$!
+		wait "$SLEEPER"
+		SLEEPER=
+		delay=$((delay * 2))
+		if [ "$delay" -gt "$BACKOFF_MAX" ]; then delay=$BACKOFF_MAX; fi
+	done
+}
+
+respond() {  # <status line> <body>
+	printf 'HTTP/1.0 %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+		"$1" "${#2}" "$2"
+}
+
+http() {
+	IFS= read -r line || exit 0
+	line=${line%"$CR"}
+	method=${line%% *}
+	path=${line#* }
+	path=${path%% *}
+	length=0
+	while IFS= read -r header; do  # Up to the blank line
+		header=${header%"$CR"}
+		[ -n "$header" ] || break
+		case $header in [Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]:*)
+			length=${header#*:}
+			length=${length# } ;;
+		esac
+	done
+	case $length in ''|*[!0-9]*) length=0 ;; esac
+	case "$method $path" in
+	"GET /status") ;;
+	"POST /start") start ;;
+	"POST /stop") stop ;;
+	"POST /title")
+		if [ "$length" -gt "$TITLE_MAX" ]; then respond "413 Payload Too Large" '{"error":"length"}'; return; fi
+		set_title "$(dd bs=1 count="$length" 2> /dev/null)" ;;
+	*" /status"|*" /start"|*" /stop"|*" /title") respond "405 Method Not Allowed" '{"error":"method"}'; return ;;
+	*) respond "404 Not Found" '{"error":"path"}'; return ;;
+	esac
+	respond "200 OK" "$(status_json)"
+}
+
+case ${1:-} in
+http) http ;;
+run) run ;;
+status) status_json; echo ;;
+start) start; status_json; echo ;;
+stop) stop; status_json; echo ;;
+*) echo "usage: $0 http | run | status | start | stop" >&2; exit 2 ;;
+esac

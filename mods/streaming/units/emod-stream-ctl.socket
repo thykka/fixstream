@@ -1,0 +1,11 @@
+# The stream's control socket: local connections only, one short-lived script per request.
+[Unit]
+Description=Stream control socket
+
+[Socket]
+ListenStream=127.0.0.1:7071
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

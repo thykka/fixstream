@@ -19,11 +19,13 @@ Moving from 4.x to 5.x affects your library; see [Your Engine DJ library](#your-
 ## Features
 
 - **Beat jump.** In Auto Loop pad mode, the pitch bend `−` / `+` buttons jump back and forward. Hold `SHIFT` to halve or double the jump size, which is shown on screen. In other pad modes the buttons work as normal.
+  - The size each track starts with is Engine's **Default Beat Jump Size** setting, which fixstream makes visible: **Control Center > Profile > Cues/Loops**. Press **Save** on the Profile tab to keep it after a restart.
 - **Extra effects.** Hold `SHIFT` and press an FX button to pick one of four extra effects. Press again to cycle through them. Without Shift, the buttons work as normal.
   - Echo: Hold Echo, Ping Pong, Reverse Reverb, Echo Out
   - Flanger: Crush, Recycler, Riser, Flex Gate
   - Delay: Reverb, Swell Verb, Reverb Rise, Reverb Drop
   - Phaser: Brake, Backspin, Scale Down, Stutter Out
+- **Live streaming.** Stream your mix to your own Icecast server over the unit's Wi-Fi, with a **Stream** switch on the recording screen. See [Live streaming](#live-streaming).
 - **Custom start-up screen.**
 
 ## What you need
@@ -46,7 +48,7 @@ Moving from 4.x to 5.x affects your library; see [Your Engine DJ library](#your-
 
 This takes a few minutes. When it's done, the new firmware can be found inside the `out` folder. It has the same name as the original file on purpose, don't rename it!
 
-If you'd rather skip a feature, add `--no-beat-jump`, `--no-extra-fx` or `--no-splash` to the end of the command in step 6.
+If you'd rather skip a feature, add `--no-beat-jump`, `--no-extra-fx`, `--no-streaming` or `--no-splash` to the end of the command in step 6.
 
 ## Step 2: Install it
 
@@ -55,6 +57,32 @@ If you'd rather skip a feature, add `--no-beat-jump`, `--no-extra-fx` or `--no-s
 3. Insert it into the unit and go to **Settings > About/Update > Options > USB/SD**.
 
 If you need to go back to the original firmware, just install the original 5.0.4 file the same way.
+
+## Live streaming
+
+The unit sends the master mix to an Icecast server you run, which your listeners connect to. The unit doesn't serve listeners itself. The stream is AAC at 160 kbit/s, and recording works as normal while it runs. Setting up a server is up to you: see [icecast.org](https://icecast.org).
+
+1. Create a text file named `icecast.txt` at the top level of a USB stick or SD card. These four lines are required:
+   ```text
+   server=https://stream.example.com:8443
+   mount=/live.aac
+   password=your source password
+   name=My stream
+   ```
+   - `server`: your server's address and port, starting with `https://` or `http://`. With `https://`, the server's certificate must be from a public certificate authority (such as Let's Encrypt) and match the address, or the unit refuses it. Use `http://` only on your own network: the password is sent unencrypted.
+   - `mount`: the mount point on the server, starting with `/`.
+   - `password`: the server's source password.
+   - `name`: the stream's name, as listeners see it.
+   - Optional: `description=…` and `genre=…`. The unit also sends the playing track's artist and title to the server, unless you add `titles=off`. Set the mount's charset to `UTF-8` in the server's configuration, or titles with characters such as `–` or `日本` are cut off or garbled.
+2. Connect the unit to Wi-Fi and insert the stick or card. If more than one is inserted, the unit reads `icecast.txt` from the first by name.
+3. Open the recording screen and turn on **Stream** at the top left. Turn it off there to stop.
+4. Check the state. In the performance view, an icon next to the record indicator is green when live, yellow while connecting or reconnecting, and red on an error. The recording screen shows the reason under its title, for example a missing key in `icecast.txt` or a wrong password.
+
+If the connection drops, the unit reconnects by itself and keeps up to about 30 seconds of audio meanwhile. Listeners usually have to reconnect too, as the server drops them when the stream goes away. Streaming is always off after the unit starts. `icecast.txt` holds your password in plain text, so keep the stick or card to yourself.
+
+**Music from streaming services goes out on the stream too.** fixstream doesn't block it. Make sure you're allowed to broadcast what you play.
+
+Tested with Icecast 2.4.4 and 2.5.0. A known issue in Icecast 2.5.0: a listener who connects to the same `https://` port as the unit can make the stream drop when they leave (an open Icecast bug). The unit reconnects within seconds. To avoid it, give listeners a different address, for example through a web server in front of Icecast.
 
 ## Your Engine DJ library
 
@@ -77,3 +105,5 @@ Restore the original firmware:
 ## License
 
 [GPL-3.0](LICENSE). This project contains no files from Numark or inMusic.
+
+The streaming mod includes a build of [FFmpeg](https://ffmpeg.org), licensed under the LGPL 2.1 or later. See [mods/streaming/NOTICE](mods/streaming/NOTICE) for its source and how to rebuild it.

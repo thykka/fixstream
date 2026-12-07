@@ -1,0 +1,10 @@
+# The stream, while it's on. Started only by a request, never at boot: no [Install] section. Lowest priority, which a stress test on the unit passed with.
+[Unit]
+Description=Stream to Icecast
+
+[Service]
+ExecStart=/usr/Engine/emod-stream run
+CPUSchedulingPolicy=idle
+TimeoutStopSec=3
+# TERM to the script only, which kills the uploader with KILL. A TERM to ffmpeg itself ends TLS cleanly, and Icecast 2.4.4 then keeps the mount and spins.
+KillMode=mixed

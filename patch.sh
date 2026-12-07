@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Patches the stock EngineOS 5.0.4 update image for the Numark Mixstream Pro with the selected mods.
 #
-# Usage: patch.sh <stock image> [--no-beat-jump] [--no-extra-fx] [--no-splash]
+# Usage: patch.sh <stock image> [--no-beat-jump] [--no-extra-fx] [--no-streaming] [--no-splash]
 #
 # Writes out/MIXSTREAMPRO-5.0.4-Update.img, the name the unit requires. Only the root filesystem and the
 # splash partition change; the image header, recoverysplash, and the partition order and compression stay
@@ -31,7 +31,7 @@ IMG_NAME=MIXSTREAMPRO-5.0.4-Update.img
 ROOTFS_SIZE=516031488
 SPLASH_SIZE=4096000  # 800x1280 BGRA, stored uncompressed
 MIN_FREE=1048576     # less rootfs free space than this (bytes) fails the patch
-PUBLIC_MODS=(02-beat-jump 04-extra-fx 07-boot-splash)  # applied in this order
+PUBLIC_MODS=(02-beat-jump 04-extra-fx 05-streaming 07-boot-splash)  # applied in this order
 
 # Two layouts: the development tree (this file beside the Python tools, mods/NN-<mod>/v5/), or patch.sh at
 # the top with tools/ and mods/<mod>/
@@ -224,12 +224,13 @@ verify_image() {
 }
 
 patch_main() {
-	local usage="usage: $0 <stock image> [--no-beat-jump] [--no-extra-fx] [--no-splash]"
+	local usage="usage: $0 <stock image> [--no-beat-jump] [--no-extra-fx] [--no-streaming] [--no-splash]"
 	local stock= mods=" ${PUBLIC_MODS[*]} " a m
 	for a in "$@"; do
 		case "$a" in
 			--no-beat-jump) mods=${mods/ 02-beat-jump / } ;;
 			--no-extra-fx) mods=${mods/ 04-extra-fx / } ;;
+			--no-streaming) mods=${mods/ 05-streaming / } ;;
 			--no-splash) mods=${mods/ 07-boot-splash / } ;;
 			-*) die "$usage" ;;
 			*) [ -z "$stock" ] || die "$usage"; stock=$a ;;

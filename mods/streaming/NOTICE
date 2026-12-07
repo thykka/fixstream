@@ -1,0 +1,46 @@
+Streaming mod: third-party software
+===================================
+
+bin/ffmpeg is FFmpeg 9.0.2 (https://ffmpeg.org/), built for the unit (32-bit ARM, glibc 2.39). It is installed on
+the unit as /usr/Engine/emod-ffmpeg.
+
+FFmpeg is licensed under the GNU Lesser General Public License, version 2.1 or later. This build has no GPL or
+nonfree parts enabled (FFmpeg's configure reports "License: LGPL version 2.1 or later"). The license text is in
+COPYING.LGPLv2.1, beside this file.
+
+Source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+SHA-256: 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+The source is used unmodified. The build makes two edits to the generated configuration: it turns off HAVE_SYSCTL,
+which the unit's glibc lacks, and it changes OpenSSL's configuration header to a 32-bit word size.
+
+Configure options (the zig wrappers and the include and library directories are set up by the build script):
+
+    --enable-cross-compile --arch=arm --cpu=cortex-a17 --target-os=linux
+    --cc=zig-cc --cxx=zig-cxx --ld=zig-ld --ar=zig-ar --ranlib=zig-ranlib --nm=/usr/bin/nm
+    --host-cc=/usr/bin/clang --pkg-config=false
+    --extra-cflags='-I../include -Wno-error'
+    --extra-ldflags='-L../lib -Wl,-rpath-link,../lib -Wl,--allow-shlib-undefined -Wl,-s'
+    --disable-autodetect --disable-doc --disable-debug --disable-stripping --disable-ffplay --disable-ffprobe
+    --disable-avdevice --disable-swscale --disable-everything --enable-openssl
+    --enable-encoder=aac --enable-decoder=pcm_s16le,pcm_s32le --enable-muxer=adts,data
+    --enable-demuxer=pcm_s16le,pcm_s32le,data --enable-protocol=pipe,icecast,http,https,tcp,tls
+    --enable-filter=aresample,abuffer,abuffersink,aformat,anull,atrim
+
+The ffmpeg binary also prints this line itself (ffmpeg -buildconf).
+
+The complete build is tools/build-ffmpeg.sh:
+
+    bash tools/build-ffmpeg.sh standalone <stock MIXSTREAMPRO-5.0.4-Update.img>
+
+It runs on macOS and needs zig, openssl@3 (headers only) and e2fsprogs from Homebrew, curl, and what
+patch.sh needs. It downloads the source above, checks its SHA-256, and writes the result to bin/ffmpeg.
+The shipped binary was built with zig 0.17.1 and OpenSSL 3.5.9's headers; with those versions the build
+is byte for byte the same as the shipped file, whose SHA-256 is pinned in apply.sh. With another
+toolchain the binary differs, and apply.sh refuses it: change the pin in apply.sh to install your own
+build.
+
+At run time ffmpeg uses the unit's own glibc, libssl and libcrypto (OpenSSL 3). Those are part of the stock
+firmware and are not shipped here.
+
+bin/shim.so and bin/emod-hold are built from shim.c and hold.c, beside this file (GPL-3.0-or-later, as the rest of
+this project), by tools/build-shim.sh.
